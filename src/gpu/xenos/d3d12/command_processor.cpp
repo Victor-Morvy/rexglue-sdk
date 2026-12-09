@@ -2193,6 +2193,28 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
           pixel_shader = nullptr;
         }
       }
+      // LOCAL FIX (lms-recomp): drop draws whose pixel shader is in gpu.xenos.skip_pixel_shaders
+      // (comma separated ucode hashes), used to remove the camera motion blur pass.
+      if (pixel_shader) {
+        static const std::vector<u64> skip_hashes = [this] {
+          std::vector<u64> hashes;
+          const std::string list = GetXenosSettings().skip_pixel_shaders.Get();
+          size_t pos = 0;
+          while (pos < list.size()) {
+            size_t end = list.find(',', pos);
+            if (end == std::string::npos) end = list.size();
+            const std::string item = list.substr(pos, end - pos);
+            if (!item.empty()) hashes.push_back(std::strtoull(item.c_str(), nullptr, 16));
+            pos = end + 1;
+          }
+          return hashes;
+        }();
+        if (!skip_hashes.empty() &&
+            std::find(skip_hashes.begin(), skip_hashes.end(), pixel_shader->GetUcodeDataHash()) !=
+                skip_hashes.end()) {
+          return true;
+        }
+      }
     }
   } else {
     // The pipeline cache requires the pixel shader to be disabled in this case.

@@ -93,6 +93,9 @@ class XenosSettings : public SettingOwner {
               "GPU when the newest readback is not ready yet");
   // LOCAL FIX (lms-recomp): collect every memexport range written during a frame and read them
   // all back in one go before the swap (one GPU wait per frame instead of one per draw).
+  // LOCAL FIX (lms-recomp): skip every draw that uses one of these pixel shaders.
+  REX_SETTING(std::string, skip_pixel_shaders, "",
+              "Comma separated pixel shader ucode hashes (hex) whose draws are skipped");
   REX_SETTING(bool, readback_memexport_batched, false,
               "Read memexport results back once per frame, before presenting, instead of after "
               "every exporting draw");
