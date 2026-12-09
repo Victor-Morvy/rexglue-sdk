@@ -85,6 +85,17 @@ class XenosSettings : public SettingOwner {
   REX_SETTING(bool, readback_memexport_fast, true,
               "Use fast double buffered memexport readback when possible, with automatic fallback "
               "to full synchronous readback");
+  // LOCAL FIX (lms-recomp): avoid draining the GPU every time a fast memexport readback slot is
+  // still in flight. The CPU keeps its previous copy instead; a full readback happens only the
+  // first time an export range is seen.
+  REX_SETTING(bool, readback_memexport_no_stall, true,
+              "With fast memexport readback, keep the previous CPU copy instead of waiting for the "
+              "GPU when the newest readback is not ready yet");
+  // LOCAL FIX (lms-recomp): collect every memexport range written during a frame and read them
+  // all back in one go before the swap (one GPU wait per frame instead of one per draw).
+  REX_SETTING(bool, readback_memexport_batched, false,
+              "Read memexport results back once per frame, before presenting, instead of after "
+              "every exporting draw");
   REX_SETTING(
       bool, async_shader_compilation, true,
       "Compile shaders and create pipelines asynchronously in background threads. This reduces "

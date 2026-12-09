@@ -747,6 +747,27 @@ bool GetResolveInfo(const XenosSettings& settings, const xenos::RegisterFile& re
          color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16_16_16)) {
       exp_bias = std::min(exp_bias + static_cast<i32>(5), static_cast<i32>(31));
     }
+    // LOCAL FIX (lms-recomp): honor copy_dest_number. With an integer number format the
+    // console stores round(value * 2^exp_bias) as a raw n-bit integer, not as a normalized
+    // fraction. The resolve shaders only pack normalized values, so store value / (2^n - 1)
+    // by lowering the exponent bias by n bits (n - 1 for signed). Without this, LEGO Marvel
+    // Super Heroes' HDR buffer (k_16_16_16_16, integer, exp_bias +13, fetched with
+    // exp_adjust -13) saturates and the whole image washes out. Xenia Canary handles this
+    // since PR #1119 / #1150.
+    if (dest_format_info.fixed &&
+        (rb_copy_dest_info.copy_dest_number == xenos::SurfaceNumberFormat::kUnsignedInteger ||
+         rb_copy_dest_info.copy_dest_number == xenos::SurfaceNumberFormat::kSignedInteger)) {
+      u32 dest_bits = 0;
+      for (u32 c = 0; c < 4; ++c) {
+        dest_bits = std::max(dest_bits, u32(dest_format_info.component_bits[c]));
+      }
+      if (dest_bits && dest_bits <= 16) {
+        bool dest_signed =
+            rb_copy_dest_info.copy_dest_number == xenos::SurfaceNumberFormat::kSignedInteger;
+        exp_bias = std::clamp(exp_bias - static_cast<i32>(dest_bits - (dest_signed ? 1 : 0)),
+                              static_cast<i32>(-32), static_cast<i32>(31));
+      }
+    }
     info_out.color_original_base = color_info.color_base;
   } else {
     info_out.color_original_base = 0;

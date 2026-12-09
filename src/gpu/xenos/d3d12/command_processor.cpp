@@ -12,8 +12,12 @@
 #include <bit>
 #include <algorithm>
 #include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <sstream>
+#include <tuple>
 #include <utility>
 
 #include <rex/bit.h>
@@ -1806,6 +1810,8 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
     return;
   }
 
+  FlushPendingMemexportReadback();
+
   if (!BeginSubmission(true)) {
     REXGPU_ERROR("IssueSwap: BeginSubmission failed");
     return;
@@ -2543,6 +2549,49 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
   }
 
   if (memexport_used) {
+    // LOCAL DIAGNOSTIC (lms-recomp): REX_MEMEXPORT_LOG=1 writes memexport_log.txt (working dir)
+    // with every distinct (vertex shader, pixel shader, export range) seen and its draw count,
+    // rewritten every 4096 memexport draws. Used to find which engine system uses memexport.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    {
+      static const bool log_enabled = [] {
+        const char* v = std::getenv("REX_MEMEXPORT_LOG");
+        return v && v[0] == '1';
+      }();
+      if (log_enabled) {
+        struct Key {
+          u64 vs, ps;
+          u32 base, size;
+          bool operator<(const Key& o) const {
+            return std::tie(vs, ps, base, size) < std::tie(o.vs, o.ps, o.base, o.size);
+          }
+        };
+        static std::map<Key, u64> stats;
+        static u64 total = 0;
+        u64 vs_hash = vertex_shader->GetUcodeDataHash();
+        u64 ps_hash = (memexport_used_pixel && pixel_shader) ? pixel_shader->GetUcodeDataHash() : 0;
+        if (memexport_ranges_.empty()) {
+          ++stats[Key{vs_hash, ps_hash, 0, 0}];
+        }
+        for (const draw_state::MemExportRange& r : memexport_ranges_) {
+          ++stats[Key{vs_hash, ps_hash, r.base_address_dwords << 2, r.size_bytes}];
+        }
+        if ((++total & 4095) == 0) {
+          if (FILE* f = std::fopen("memexport_log.txt", "w")) {
+            std::fprintf(f, "memexport draws: %llu, distinct: %zu\n", (unsigned long long)total,
+                         stats.size());
+            for (const auto& [k, n] : stats) {
+              std::fprintf(f, "vs=%016llX ps=%016llX addr=%08X size=%8u draws=%llu\n",
+                           (unsigned long long)k.vs, (unsigned long long)k.ps, k.base, k.size,
+                           (unsigned long long)n);
+            }
+            std::fclose(f);
+          }
+        }
+      }
+    }
+#pragma clang diagnostic pop
     shared_memory_->MarkUAVWritesCommitNeeded();
     if (!memexport_ranges_.empty()) {
       for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
@@ -2559,7 +2608,12 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
         memexport_total_size += memexport_range.size_bytes;
       }
       if (memexport_total_size != 0) {
-        if (GetXenosSettings().readback_memexport_fast.Get()) {
+        if (GetXenosSettings().readback_memexport_batched.Get()) {
+          for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
+            u32 start = memexport_range.base_address_dwords << 2;
+            memexport_pending_ranges_.emplace_back(start, start + memexport_range.size_bytes);
+          }
+        } else if (GetXenosSettings().readback_memexport_fast.Get()) {
           IssueDrawMemexportReadbackFastPath(memexport_total_size);
         } else {
           IssueDrawMemexportReadbackFullPath(memexport_total_size);
@@ -2569,6 +2623,63 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
   }
 
   return true;
+}
+
+void D3D12CommandProcessor::FlushPendingMemexportReadback() {
+  if (memexport_pending_ranges_.empty()) {
+    return;
+  }
+  // Merge overlapping / touching ranges so each byte is copied once.
+  std::sort(memexport_pending_ranges_.begin(), memexport_pending_ranges_.end());
+  std::vector<std::pair<u32, u32>> merged;
+  merged.reserve(memexport_pending_ranges_.size());
+  for (const auto& r : memexport_pending_ranges_) {
+    if (!merged.empty() && r.first <= merged.back().second) {
+      merged.back().second = std::max(merged.back().second, r.second);
+    } else {
+      merged.push_back(r);
+    }
+  }
+  memexport_pending_ranges_.clear();
+
+  u32 total_size = 0;
+  for (const auto& r : merged) {
+    total_size += r.second - r.first;
+  }
+  if (!total_size || !BeginSubmission(true)) {
+    return;
+  }
+  ID3D12Resource* readback_buffer = RequestReadbackBuffer(total_size);
+  if (!readback_buffer) {
+    return;
+  }
+  shared_memory_->UseAsCopySource();
+  SubmitBarriers();
+  ID3D12Resource* shared_memory_buffer = shared_memory_->GetBuffer();
+  u32 offset = 0;
+  for (const auto& r : merged) {
+    deferred_command_list_.D3DCopyBufferRegion(readback_buffer, offset, shared_memory_buffer,
+                                               r.first, r.second - r.first);
+    offset += r.second - r.first;
+  }
+  if (!AwaitAllQueueOperationsCompletion()) {
+    return;
+  }
+  D3D12_RANGE readback_range = {0, total_size};
+  void* mapping = nullptr;
+  if (FAILED(readback_buffer->Map(0, &readback_range, &mapping))) {
+    return;
+  }
+  const u8* bytes = reinterpret_cast<const u8*>(mapping);
+  for (const auto& r : merged) {
+    u32 size = r.second - r.first;
+    if (u8* destination = GetPhysicalForWrite(physical_memory_, r.first, size)) {
+      std::memcpy(destination, bytes, size);
+    }
+    bytes += size;
+  }
+  D3D12_RANGE written_range = {};
+  readback_buffer->Unmap(0, &written_range);
 }
 
 bool D3D12CommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size) {
@@ -2698,6 +2809,29 @@ bool D3D12CommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) {
                              total_size <= readback.written_size[read_index] &&
                              readback.submission_written[read_index] &&
                              readback.submission_written[read_index] <= submission_completed_;
+  if (!previous_slot_ready && GetXenosSettings().readback_memexport_no_stall.Get()) {
+    // LOCAL FIX (lms-recomp): the older slot holds data from an earlier export of this range that
+    // the GPU has not finished yet. Draining every queue here stalled the game many times per
+    // frame (Spider-Man web swinging in the hub: ~25 FPS). If the older slot was written in this
+    // same submission (the range is exported twice per frame), keep the CPU copy from the last
+    // completed readback. If it was written in an earlier submission, wait only for that one
+    // instead of ending this submission and draining the queue. Never waiting at all (keeping
+    // stale data) was tried and makes geometry explode, since ranges are reused within a frame.
+    // Only a range never read back before needs the full path.
+    const u64 read_submission = readback.submission_written[read_index];
+    const bool read_slot_written = readback.buffers[read_index] &&
+                                   readback.mapped_data[read_index] && read_submission != 0 &&
+                                   total_size <= readback.sizes[read_index] &&
+                                   total_size <= readback.written_size[read_index];
+    if (read_slot_written) {
+      if (read_submission >= submission_current_) {
+        readback.current_index = read_index;
+        return true;
+      }
+      CheckSubmissionFence(read_submission);
+      previous_slot_ready = read_submission <= submission_completed_;
+    }
+  }
   if (!previous_slot_ready) {
     IssueDrawMemexportReadbackFullPath(total_size);
     readback.current_index = read_index;

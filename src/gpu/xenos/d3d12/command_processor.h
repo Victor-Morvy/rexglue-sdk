@@ -386,6 +386,9 @@ class D3D12CommandProcessor : public CommandProcessor {
   bool IssueCopyReadbackResolvePath();
   bool IssueDrawMemexportReadbackFullPath(u32 total_size);
   bool IssueDrawMemexportReadbackFastPath(u32 total_size);
+  // LOCAL FIX (lms-recomp): batched memexport readback, one GPU wait per frame (see setting
+  // readback_memexport_batched).
+  void FlushPendingMemexportReadback();
 
   /** Returns a COPY_DEST buffer for reading GPU data back, synchronized right after use. */
   ID3D12Resource* RequestReadbackBuffer(u32 size);
@@ -715,6 +718,8 @@ class D3D12CommandProcessor : public CommandProcessor {
   D3D_PRIMITIVE_TOPOLOGY primitive_topology_;
 
   std::vector<draw_state::MemExportRange> memexport_ranges_;
+  // Byte ranges [start, end) exported this frame and not read back yet (batched mode).
+  std::vector<std::pair<u32, u32>> memexport_pending_ranges_;
 };
 
 }  // namespace rex::gpu::d3d12
