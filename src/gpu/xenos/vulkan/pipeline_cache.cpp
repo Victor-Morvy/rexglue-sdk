@@ -999,6 +999,8 @@ bool VulkanPipelineCache::TranslateAnalyzedShader(SPIRVShaderTranslator& transla
   if (translation.GetOrCreateShaderModule() == VK_NULL_HANDLE) {
     return false;
   }
+  // LOCAL FIX (lms-recomp): the module holds its own copy of the SPIR-V; drop ours (~260 MB).
+  translation.ReleaseTranslatedBinary();
 
   if (shader.EnterBindingLayoutUserUIDSetup()) {
     size_t texture_binding_layout_uid = kLayoutUIDEmpty;

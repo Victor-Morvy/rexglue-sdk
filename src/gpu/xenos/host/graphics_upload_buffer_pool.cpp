@@ -27,6 +27,27 @@ GraphicsUploadBufferPool::~GraphicsUploadBufferPool() {
 void GraphicsUploadBufferPool::Reclaim(u64 completed_submission_index) {
   ReclaimPages(submitted_first_, submitted_last_, writable_first_, writable_last_,
                completed_submission_index);
+  // LOCAL FIX (lms-recomp): the pool only ever grew, so one upload spike (a level load) kept
+  // hundreds of MB of host-visible memory forever. Keep the current page plus a few free ones
+  // and release the rest; that memory is plain RAM on phones (unified memory).
+  if (!writable_first_) {
+    return;
+  }
+  size_t kept = 0;
+  Page* last_kept = writable_first_;
+  Page* page = writable_first_->next;
+  while (page && kept < kMaxFreePages) {
+    last_kept = page;
+    page = page->next;
+    ++kept;
+  }
+  last_kept->next = nullptr;
+  writable_last_ = last_kept;
+  while (page) {
+    Page* next = page->next;
+    delete page;
+    page = next;
+  }
 }
 
 void GraphicsUploadBufferPool::ResetSubmissionTimeline() {

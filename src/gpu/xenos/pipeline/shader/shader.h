@@ -637,6 +637,15 @@ class REX_GPU_XENOS_API Shader : public rex::NonCopyable {
 
     const std::vector<u8>& GetTranslatedBinary() const { return translated_binary_; }
 
+    /**
+     * LOCAL FIX (lms-recomp): frees the translated binary once the host object made from it
+     * exists (Vulkan shader module). It is kept in the on-disk shader storage, not needed here.
+     */
+    void ReleaseTranslatedBinary() {
+      std::vector<u8>().swap(translated_binary_);
+      std::string().swap(host_disassembly_);
+    }
+
     /** Sets the host disassembly when it depends on the GPU driver. */
     void SetHostDisassembly(std::string disassembly) { host_disassembly_ = std::move(disassembly); }
 
