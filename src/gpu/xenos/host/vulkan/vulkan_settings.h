@@ -32,6 +32,16 @@ class VulkanSettings : public SettingOwner {
   REX_SETTING(bool, async_skip_incomplete_frames, true,
               "When async shader compilation is enabled, skip presenting frames that used "
               "placeholder pipelines to avoid visible flashing");
+  // LOCAL (lms-recomp): phone texture mode, see VulkanTextureCache::GetHostSkippedLevels.
+  REX_SETTING(bool, force_bc_decompression, false,
+              "Decompress DXT/BC textures to RGBA8 as on GPUs without BC (Mali), to measure",
+              kInitOnly);
+  REX_SETTING(i32, texture_skip_top_mips, 0,
+              "Drop this many most detailed mip levels of large mipmapped 2D textures",
+              Range{0, 4});
+  REX_SETTING(i32, texture_skip_min_size, 512,
+              "Smallest width or height of a texture whose top mips texture_skip_top_mips drops",
+              Range{16, 8192});
   REX_SETTING(bool, submit_on_primary_buffer_end, true,
               "Submit command buffer when PM4 primary buffer ends");
   REX_SETTING(bool, dynamic_rendering, true,

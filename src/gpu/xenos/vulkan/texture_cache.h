@@ -148,6 +148,7 @@ class VulkanTextureCache final : public TextureCache {
   u32 GetMaxHostTextureDepthOrArraySize(xenos::DataDimension dimension) const override;
 
   std::unique_ptr<Texture> CreateTexture(TextureKey key) override;
+  u32 GetHostSkippedLevels(const TextureKey& key) const;
 
   bool CommitScaledResolveMemory(u32 start_unscaled, u32 length_unscaled,
                                  u32 length_scaled_alignment_log2 = 0) override;

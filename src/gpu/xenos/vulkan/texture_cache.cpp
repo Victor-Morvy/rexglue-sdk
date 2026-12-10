@@ -1043,6 +1043,26 @@ u32 VulkanTextureCache::GetMaxHostTextureDepthOrArraySize(xenos::DataDimension d
   }
 }
 
+// LOCAL (lms-recomp): phone texture mode. Large mipmapped 2D/cube textures keep only guest
+// levels skip..mip_max_level on the host: host level N holds guest level N + skip. Normalized
+// sampling picks the right level by itself because the host image is smaller; the guest data
+// of the dropped levels is never loaded.
+u32 VulkanTextureCache::GetHostSkippedLevels(const TextureKey& key) const {
+  const auto& settings = command_processor_.GetVulkanSettings();
+  const u32 skip_max = u32(std::max(settings.texture_skip_top_mips.Get(), 0));
+  if (!skip_max || key.scaled_resolve || key.dimension == xenos::DataDimension::k3D ||
+      key.dimension == xenos::DataDimension::k1D) {
+    return 0;
+  }
+  const u32 min_size = u32(std::max(settings.texture_skip_min_size.Get(), 16));
+  u32 skip = 0;
+  while (skip < skip_max && skip < key.mip_max_level &&
+         std::max(key.GetWidth(), key.GetHeight()) >> skip >= min_size) {
+    ++skip;
+  }
+  return skip;
+}
+
 std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(TextureKey key) {
   VkFormat formats[] = {VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
   const HostFormatPair& host_format = GetHostFormatPair(key);
@@ -1093,6 +1113,12 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(Texture
   }
   image_create_info.extent.depth = is_3d ? depth_or_array_size : 1;
   image_create_info.mipLevels = key.mip_max_level + 1;
+  if (const u32 skipped_levels = GetHostSkippedLevels(key)) {
+    image_create_info.extent.width = std::max(image_create_info.extent.width >> skipped_levels, 1u);
+    image_create_info.extent.height =
+        std::max(image_create_info.extent.height >> skipped_levels, 1u);
+    image_create_info.mipLevels -= skipped_levels;
+  }
   image_create_info.arrayLayers = is_3d ? 1 : depth_or_array_size;
   image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -1203,6 +1229,13 @@ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
   u32 level_first = load_base ? 0 : 1;
   u32 level_last = load_mips ? texture_key.mip_max_level : 0;
   REX_ASSERT(level_first <= level_last);
+  const u32 host_skipped_levels = GetHostSkippedLevels(texture_key);
+  if (host_skipped_levels) {
+    level_first = std::max(level_first, host_skipped_levels);
+    if (!load_mips || level_first > level_last) {
+      return true;  // Only dropped levels were requested.
+    }
+  }
   u32 level_packed = guest_layout.packed_level;
   u32 level_stored_first = std::min(level_first, level_packed);
   u32 level_stored_last = std::min(level_last, level_packed);
@@ -1660,7 +1693,7 @@ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
     copy_region.bufferRowLength = level_host_layout.x_pitch_blocks * host_block_width;
     copy_region.bufferImageHeight = level_host_layout.y_pitch_blocks * host_block_height;
     copy_region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    copy_region.imageSubresource.mipLevel = level;
+    copy_region.imageSubresource.mipLevel = level - host_skipped_levels;
     copy_region.imageSubresource.baseArrayLayer = 0;
     copy_region.imageSubresource.layerCount = array_size;
     copy_region.imageOffset.x = 0;
@@ -2324,12 +2357,16 @@ bool VulkanTextureCache::Initialize() {
     }
   }
   // textureCompressionBC is not checked because devices may expose some BC formats without it.
+  // LOCAL (lms-recomp): gpu.vulkan.force_bc_decompression takes the no-BC path to measure it.
+  const bool force_bc_decompression =
+      command_processor_.GetVulkanSettings().force_bc_decompression.Get();
   HostFormatPair& host_format_dxt1 =
       host_formats_[std::to_underlying(xenos::TextureFormat::k_DXT1)];
   REX_ASSERT(host_format_dxt1.format_unsigned.format == VK_FORMAT_BC1_RGBA_UNORM_BLOCK);
   ifn.vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
                                           &format_properties);
-  if ((format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
+  if (force_bc_decompression ||
+      (format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
     host_format_dxt1.format_unsigned.load_shader = kLoadShaderIndexDXT1ToRGBA8;
     host_format_dxt1.format_unsigned.format = VK_FORMAT_R8G8B8A8_UNORM;
     host_format_dxt1.format_unsigned.block_compressed = false;
@@ -2341,7 +2378,8 @@ bool VulkanTextureCache::Initialize() {
   REX_ASSERT(host_format_dxt2_3.format_unsigned.format == VK_FORMAT_BC2_UNORM_BLOCK);
   ifn.vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_BC2_UNORM_BLOCK,
                                           &format_properties);
-  if ((format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
+  if (force_bc_decompression ||
+      (format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
     host_format_dxt2_3.format_unsigned.load_shader = kLoadShaderIndexDXT3ToRGBA8;
     host_format_dxt2_3.format_unsigned.format = VK_FORMAT_R8G8B8A8_UNORM;
     host_format_dxt2_3.format_unsigned.block_compressed = false;
@@ -2353,7 +2391,8 @@ bool VulkanTextureCache::Initialize() {
   REX_ASSERT(host_format_dxt4_5.format_unsigned.format == VK_FORMAT_BC3_UNORM_BLOCK);
   ifn.vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_BC3_UNORM_BLOCK,
                                           &format_properties);
-  if ((format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
+  if (force_bc_decompression ||
+      (format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
     host_format_dxt4_5.format_unsigned.load_shader = kLoadShaderIndexDXT5ToRGBA8;
     host_format_dxt4_5.format_unsigned.format = VK_FORMAT_R8G8B8A8_UNORM;
     host_format_dxt4_5.format_unsigned.block_compressed = false;
@@ -2364,7 +2403,8 @@ bool VulkanTextureCache::Initialize() {
   REX_ASSERT(host_format_dxn.format_unsigned.format == VK_FORMAT_BC5_UNORM_BLOCK);
   ifn.vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_BC5_UNORM_BLOCK,
                                           &format_properties);
-  if ((format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
+  if (force_bc_decompression ||
+      (format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
     host_format_dxn.format_unsigned.load_shader = kLoadShaderIndexDXNToRG8;
     host_format_dxn.format_unsigned.format = VK_FORMAT_R8G8_UNORM;
     host_format_dxn.format_unsigned.block_compressed = false;
@@ -2374,7 +2414,8 @@ bool VulkanTextureCache::Initialize() {
   REX_ASSERT(host_format_dxt5a.format_unsigned.format == VK_FORMAT_BC4_UNORM_BLOCK);
   ifn.vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_BC4_UNORM_BLOCK,
                                           &format_properties);
-  if ((format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
+  if (force_bc_decompression ||
+      (format_properties.optimalTilingFeatures & kLinearFilterFeatures) != kLinearFilterFeatures) {
     host_format_dxt5a.format_unsigned.load_shader = kLoadShaderIndexDXT5AToR8;
     host_format_dxt5a.format_unsigned.format = VK_FORMAT_R8_UNORM;
     host_format_dxt5a.format_unsigned.block_compressed = false;
