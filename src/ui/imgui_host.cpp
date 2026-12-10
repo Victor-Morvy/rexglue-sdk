@@ -382,6 +382,9 @@ ImDrawData* ImGuiHost::BuildFrame() {
 
   io.DisplaySize.x = static_cast<f32>(display_width_) / content_scale_;
   io.DisplaySize.y = static_cast<f32>(display_height_) / content_scale_;
+  // LOCAL (lms-recomp): report the pixels-per-unit scale so overlays can map physical touch
+  // coordinates (the renderer does not read this field).
+  io.DisplayFramebufferScale = ImVec2(content_scale_, content_scale_);
 
   ImGui::NewFrame();
   capture_.Update(io);

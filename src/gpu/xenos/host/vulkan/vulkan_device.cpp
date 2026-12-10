@@ -77,11 +77,12 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       return nullptr;
     }
     if (!supported_features.vertexPipelineStoresAndAtomics) {
+      // LOCAL (lms-recomp): Mali lacks it; the game's only memexport VS runs as a buffer copy
+      // (gpu.xenos.memexport_copy_shaders), other vertex exports are dropped.
       REXUI_WARN(
-          "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics, which "
-          "is required for Vulkan GPU emulation parity",
+          "Vulkan device '{}' doesn't support vertexPipelineStoresAndAtomics; vertex shader "
+          "memory export is unavailable",
           std::string_view{properties.deviceName});
-      return nullptr;
     }
     if (settings.require_geometry_shader.Get() && !supported_features.geometryShader) {
       REXUI_WARN(

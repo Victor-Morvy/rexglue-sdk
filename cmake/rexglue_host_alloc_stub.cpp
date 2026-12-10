@@ -1,3 +1,8 @@
+// LOCAL (lms-recomp): on Android libc++_shared keeps its own operator new (malloc), so mixing
+// it with the forwarders frees foreign pointers. Use the default allocator there, as under TSan.
+#if defined(__ANDROID__)
+#define REX_HOST_ALLOC_SANITIZED 1
+#endif
 #if defined(__has_feature)
 #if __has_feature(thread_sanitizer)
 #define REX_HOST_ALLOC_SANITIZED 1

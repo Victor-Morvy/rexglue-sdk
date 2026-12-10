@@ -17,6 +17,7 @@
 #include <rex/platform/perf.h>
 #include "gpu/xenos/vulkan/command_processor.h"
 #include "gpu/xenos/vulkan/deferred_command_buffer.h"
+#include "gpu/xenos/vulkan/frame_stats.h"
 #include <rex/math.h>
 
 namespace rex::gpu::vulkan {
@@ -45,6 +46,12 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
     stream += kCommandHeaderSizeElements;
     stream_remaining -= kCommandHeaderSizeElements;
 
+    {
+      const size_t ci = static_cast<size_t>(header.command);
+      if (ci < lms_stats::kMaxCommands) {
+        lms_stats::Commands()[ci].fetch_add(1, std::memory_order_relaxed);
+      }
+    }
     switch (header.command) {
       case Command::kVkBeginRenderPass: {
         auto& args = *reinterpret_cast<const ArgsVkBeginRenderPass*>(stream);
@@ -55,6 +62,9 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
         render_pass_begin_info.renderPass = args.render_pass;
         render_pass_begin_info.framebuffer = args.framebuffer;
         render_pass_begin_info.renderArea = args.render_area;
+        lms_stats::PassPixels().fetch_add(
+            u64(args.render_area.extent.width) * args.render_area.extent.height,
+            std::memory_order_relaxed);
         render_pass_begin_info.clearValueCount = args.clear_value_count;
         if (render_pass_begin_info.clearValueCount) {
           offset_bytes = rex::RoundUpPow2(offset_bytes, alignof(VkClearValue));
@@ -213,6 +223,9 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
         rendering_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
         rendering_info.flags = args.flags;
         rendering_info.renderArea = args.render_area;
+        lms_stats::PassPixels().fetch_add(
+            u64(args.render_area.extent.width) * args.render_area.extent.height,
+            std::memory_order_relaxed);
         rendering_info.layerCount = args.layer_count;
         rendering_info.viewMask = args.view_mask;
         rendering_info.colorAttachmentCount = args.color_attachment_count;

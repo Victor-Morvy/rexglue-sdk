@@ -33,6 +33,8 @@ class VulkanSettings : public SettingOwner {
               "When async shader compilation is enabled, skip presenting frames that used "
               "placeholder pipelines to avoid visible flashing");
   // LOCAL (lms-recomp): phone texture mode, see VulkanTextureCache::GetHostSkippedLevels.
+  REX_SETTING(bool, log_frame_stats, false,
+              "Log GPU command counts and FPS every 2 seconds (lms-recomp diagnostic)");
   REX_SETTING(bool, force_bc_decompression, false,
               "Decompress DXT/BC textures to RGBA8 as on GPUs without BC (Mali), to measure",
               kInitOnly);

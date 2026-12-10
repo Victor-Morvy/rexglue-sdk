@@ -1445,6 +1445,11 @@ void SPIRVShaderTranslator::ProcessAllocInstruction(const ParsedAllocInstruction
                                                     u8 export_em) {
   bool start_memexport =
       instr.type == xenos::ucode::AllocType::kMemory && GetCurrentShader().GetMemExportEMWritten();
+  // LOCAL (lms-recomp): without vertex stores (Mali) the memexport variables are not created.
+  if (!IsMemoryExportUsed()) {
+    export_em = 0;
+    start_memexport = false;
+  }
   if (export_em || start_memexport) {
     CloseExecConditionals();
   }
@@ -3340,7 +3345,7 @@ void SPIRVShaderTranslator::StoreResult(const InstructionResult& result, spv::Id
       if (!can_store_memexport_address) {
         return;
       }
-      if (!GetCurrentShader().GetMemExportEMWritten()) {
+      if (!GetCurrentShader().GetMemExportEMWritten() || !IsMemoryExportUsed()) {
         return;
       }
       target_pointer = var_main_memexport_address_;

@@ -13,7 +13,9 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <chrono>
 #include <cstdio>
+#include <format>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -55,6 +57,8 @@
 #include "gpu/xenos/host/vulkan/vulkan_objects.h"
 
 static_assert(GLSLANG_VERSION_MAJOR == 11);
+
+#include "gpu/xenos/vulkan/frame_stats.h"
 
 namespace rex::gpu::vulkan {
 
@@ -904,9 +908,9 @@ bool VulkanCommandProcessor::SetupContext() {
                 "D3D12 parity, but unsupported by the selected device");
   }
   if (!device_properties.vertexPipelineStoresAndAtomics) {
-    REXGPU_FAIL(false,
-                "Vulkan vertexPipelineStoresAndAtomics is required for GPU emulation and "
-                "D3D12 parity, but unsupported by the selected device");
+    // LOCAL (lms-recomp): allowed, see memexport_copy_shaders.
+    REXGPU_WARN("Vulkan vertexPipelineStoresAndAtomics is unsupported: vertex memory export "
+                "only works through gpu.xenos.memexport_copy_shaders");
   }
   if (!device_properties.geometryShader) {
     if (vulkan_device->IsGeometryShaderRequired()) {
@@ -2206,6 +2210,38 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
   }
 
   // LOCAL FIX (lms-recomp): batched memexport readback and the live shader skip list.
+  if (GetVulkanSettings().log_frame_stats.Get()) {
+    static auto last = std::chrono::steady_clock::now();
+    static u64 frames = 0;
+    ++frames;
+    const auto now = std::chrono::steady_clock::now();
+    const double secs = std::chrono::duration<double>(now - last).count();
+    if (secs >= 2.0) {
+      static const char* kNames[] = {
+          "BeginRenderPass", "BeginQuery", "BindDescriptorSets", "BindIndexBuffer", "BindPipeline",
+          "BindVertexBuffers", "ClearAttachments", "ClearColorImage", "CopyBuffer",
+          "CopyBufferToImage", "CopyQueryPoolResults", "Dispatch", "Draw", "DrawIndexed",
+          "EndQuery", "EndRenderPass", "BeginRendering", "EndRendering", "PipelineBarrier",
+          "PushConstants", "ResetQueryPool", "SetBlendConstants", "SetDepthBias", "SetScissor",
+          "SetStencilCompareMask", "SetStencilReference", "SetStencilWriteMask", "SetViewport"};
+      std::string line;
+      const double per = frames ? 1.0 / double(frames) : 0.0;
+      for (size_t i = 0; i < std::size(kNames); ++i) {
+        const u64 n = lms_stats::Commands()[i].exchange(0, std::memory_order_relaxed);
+        if (n) line += std::format(" {}={:.0f}", kNames[i], double(n) * per);
+      }
+      REXGPU_INFO(
+          "frame stats: {:.2f} fps | per frame: submits={:.1f} pass_mpix={:.1f} tex_loads={:.1f} "
+          "tex_load_mb={:.2f} resolves={:.1f} |{}",
+          double(frames) / secs, double(lms_stats::Submissions().exchange(0)) * per,
+          double(lms_stats::PassPixels().exchange(0)) * per / 1e6,
+          double(lms_stats::TextureLoads().exchange(0)) * per,
+          double(lms_stats::TextureLoadBytes().exchange(0)) * per / 1048576.0,
+          double(lms_stats::Resolves().exchange(0)) * per, line);
+      frames = 0;
+      last = now;
+    }
+  }
   FlushPendingMemexportReadback();
   lms::ReloadShaderSkipList(GetXenosSettings().skip_pixel_shaders.Get());
 
@@ -3520,11 +3556,34 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
       IsMemExportCopyShader(GetXenosSettings().memexport_copy_shaders.Get(),
                             vertex_shader->GetUcodeDataHash())) {
     const auto initiator = regs.Get<xenos::reg::VGT_DRAW_INITIATOR>();
-    const xenos::VertexFetch vf0 = regs.GetVertexFetch(0);
+    // The shader's vfetch names its own fetch constant; take the first one it uses.
+    u32 vfetch_index = 0;
+    {
+      const Shader::ConstantRegisterMap& cmap = vertex_shader->GetConstantRegisterMap();
+      for (u32 i = 0; i < rex::CountOf(cmap.vertex_fetch_bitmap); ++i) {
+        u32 bit;
+        if (rex::bit_scan_forward(cmap.vertex_fetch_bitmap[i], &bit)) {
+          vfetch_index = i * 32 + bit;
+          break;
+        }
+      }
+    }
+    const xenos::VertexFetch vf0 = regs.GetVertexFetch(vfetch_index);
     const u32 cbase = regs.Get<xenos::reg::SQ_VS_CONST>().base;
     const xenos::MemExportStream stream = regs.GetMemExportStream(cbase + 0);
     const i32 index_offset = regs.Get<i32>(xenos::Register::VGT_INDX_OFFSET);
     const u32 count = initiator.num_indices;
+    {
+      static int logged = 0;
+      if (logged < 0) {
+        ++logged;
+        REXGPU_WARN("memexport copy: vfetch={} sel={} count={} vf0.type={} vf0.addr={:08X} vf0.size={} "
+                    "stream.c01={} base={:08X} index_count={} indx_offset={} cbase={}",
+                    vfetch_index, u32(initiator.source_select), count, u32(vf0.type), vf0.address << 2,
+                    vf0.size << 2, u32(stream.const_0x1), u32(stream.base_address) << 2,
+                    u32(stream.index_count), index_offset, cbase);
+      }
+    }
     if (initiator.source_select == xenos::SourceSelect::kAutoIndex && count &&
         vf0.type == xenos::FetchConstantType::kVertex && stream.const_0x1 == 0x1 &&
         index_offset >= 0) {
@@ -3534,6 +3593,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
       const u32 dst_limit = stream.index_count * 8;  // 8-byte elements
       if (size <= dst_limit && src + size <= SharedMemory::kBufferSize &&
           dst + size <= SharedMemory::kBufferSize && (src + size <= dst || dst + size <= src)) {
+        if (GetXenosSettings().memexport_copy_on_cpu.Get()) {
+          auto source = physical_memory_.GetReadOnlyPhysicalSpan({src, size});
+          if (source && physical_memory_.CopyToPhysical(dst, *source)) {
+            return true;
+          }
+        }
         if (!BeginSubmission(true)) {
           return draw_fail("begin_submission_memexport_copy");
         }
@@ -4032,7 +4097,18 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
             mcc.enabled && vertex_shader->GetUcodeDataHash() == 0x9E10D1C39A24E18Bull &&
             !memexport_ranges_.empty()) {
           MemCopyRecord r{};
-          const xenos::VertexFetch vf0 = regs.GetVertexFetch(0);
+          u32 vfi = 0;
+          {
+            const Shader::ConstantRegisterMap& cmap = vertex_shader->GetConstantRegisterMap();
+            for (u32 i = 0; i < rex::CountOf(cmap.vertex_fetch_bitmap); ++i) {
+              u32 bit;
+              if (rex::bit_scan_forward(cmap.vertex_fetch_bitmap[i], &bit)) {
+                vfi = i * 32 + bit;
+                break;
+              }
+            }
+          }
+          const xenos::VertexFetch vf0 = regs.GetVertexFetch(vfi);
           r.src = vf0.address << 2;
           r.src_size = vf0.size << 2;
           r.fetch_endian = u32(vf0.endian);
@@ -4417,6 +4493,7 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) 
 }
 
 bool VulkanCommandProcessor::IssueCopy() {
+  lms_stats::Resolves().fetch_add(1, std::memory_order_relaxed);
 #if REXGPU_FINE_GRAINED_DRAW_SCOPES
   REX_PROFILE_SCOPE("gpu");
 #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
@@ -5234,6 +5311,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
 }
 
 bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+  lms_stats::Submissions().fetch_add(1, std::memory_order_relaxed);
   const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
   const VkDevice device = vulkan_device->GetDevice();

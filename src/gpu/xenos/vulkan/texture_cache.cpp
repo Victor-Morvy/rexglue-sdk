@@ -29,6 +29,8 @@
 #include "gpu/xenos/host/vulkan/ui_sampler.h"
 #include "gpu/xenos/host/vulkan/vulkan_objects.h"
 
+#include "gpu/xenos/vulkan/frame_stats.h"
+
 namespace rex::gpu::vulkan {
 
 namespace shaders {
@@ -1303,6 +1305,8 @@ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture,
         level_guest_z_extent_texels;
     host_buffer_size += level_host_layout.layer_size_bytes * array_size;
   }
+  lms_stats::TextureLoads().fetch_add(1, std::memory_order_relaxed);
+  lms_stats::TextureLoadBytes().fetch_add(host_buffer_size, std::memory_order_relaxed);
   VulkanCommandProcessor::ScratchBufferAcquisition scratch_buffer_acquisition(
       command_processor_.AcquireScratchGPUBuffer(
           host_buffer_size, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT));

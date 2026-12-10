@@ -100,6 +100,10 @@ class XenosSettings : public SettingOwner {
   // GPU memcpy through memexport (fetch 64 bytes per vertex from vf0, export them unchanged to
   // stream c0). Their draws become a buffer copy inside shared memory, which needs no vertex
   // shader stores (missing on Mali) and no shader at all.
+  // LOCAL (lms-recomp): do the memexport memcpy on the CPU (source is CPU-written skinning data):
+  // no GPU copy, no render pass break on tilers (Mali), no readback.
+  REX_SETTING(bool, memexport_copy_on_cpu, false,
+              "Run memexport_copy_shaders copies on the CPU instead of the GPU");
   REX_SETTING(std::string, memexport_copy_shaders, "",
               "Vertex shader hashes of memexport memcpy shaders to run as buffer copies");
   REX_SETTING(bool, readback_memexport_batched, false,
