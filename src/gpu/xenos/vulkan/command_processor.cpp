@@ -43,6 +43,7 @@
 #include "gpu/xenos/vulkan/render_target_cache.h"
 #include "gpu/xenos/vulkan/shader.h"
 #include "gpu/xenos/vulkan/shared_memory.h"
+#include "gpu/xenos/shader_skip_list.h"
 #include <rex/xenos/fetch.h>
 #include <rex/xenos/format.h>
 #include <rex/xenos/state.h>
@@ -2146,6 +2147,10 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
     return;
   }
 
+  // LOCAL FIX (lms-recomp): batched memexport readback and the live shader skip list.
+  FlushPendingMemexportReadback();
+  lms::ReloadShaderSkipList(GetXenosSettings().skip_pixel_shaders.Get());
+
   // Opens a submission when the swap is the only command in the frame.
   if (!BeginSubmission(true)) {
     REXGPU_ERROR("XELOG_GPU PRESENT: BeginSubmission FAILED");
@@ -3449,6 +3454,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
   }
   pipeline_cache_->AnalyzeShaderUCode(*vertex_shader);
   bool memexport_used_vertex = vertex_shader->GetMemExportEMWritten() != 0;
+  // LOCAL FIX (lms-recomp): live shader skip list (gpu/xenos/shader_skip_list.h).
+  if (!memexport_used_vertex &&
+      lms::ShaderSkipList().Contains(lms::ShaderSkipList().vs, vertex_shader->GetUcodeDataHash())) {
+    return true;
+  }
   if (memexport_used_vertex) {
     if (!device_properties.vertexPipelineStoresAndAtomics) {
       REXGPU_FAIL(false,
@@ -3474,6 +3484,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
         if (!draw_state::IsPixelShaderNeededWithRasterization(*pixel_shader, regs)) {
           pixel_shader = nullptr;
         }
+      }
+      if (pixel_shader &&
+          lms::ShaderSkipList().Contains(lms::ShaderSkipList().ps,
+                                         pixel_shader->GetUcodeDataHash())) {
+        return true;
       }
     }
   } else {
@@ -3903,7 +3918,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
       memexport_total_size += memexport_range.size_bytes;
     }
     if (memexport_total_size) {
-      if (GetXenosSettings().readback_memexport_fast.Get()) {
+      if (GetXenosSettings().readback_memexport_batched.Get()) {
+        for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
+          const u32 start = memexport_range.base_address_dwords << 2;
+          memexport_pending_ranges_.emplace_back(start, start + memexport_range.size_bytes);
+        }
+      } else if (GetXenosSettings().readback_memexport_fast.Get()) {
         IssueDrawMemexportReadbackFastPath(memexport_total_size);
       } else {
         IssueDrawMemexportReadbackFullPath(memexport_total_size);
@@ -3912,6 +3932,39 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
   }
 
   return true;
+}
+
+void VulkanCommandProcessor::FlushPendingMemexportReadback() {
+  if (memexport_pending_ranges_.empty()) {
+    return;
+  }
+  // Merge overlapping / touching ranges, then reuse the full readback path on them.
+  std::sort(memexport_pending_ranges_.begin(), memexport_pending_ranges_.end());
+  std::vector<draw_state::MemExportRange> merged;
+  u32 total_size = 0;
+  u32 cur_start = memexport_pending_ranges_.front().first;
+  u32 cur_end = memexport_pending_ranges_.front().second;
+  auto emit = [&]() {
+    merged.emplace_back(cur_start >> 2, cur_end - cur_start);
+    total_size += cur_end - cur_start;
+  };
+  for (const auto& range : memexport_pending_ranges_) {
+    if (range.first <= cur_end) {
+      cur_end = std::max(cur_end, range.second);
+    } else {
+      emit();
+      cur_start = range.first;
+      cur_end = range.second;
+    }
+  }
+  emit();
+  memexport_pending_ranges_.clear();
+  if (!total_size || !BeginSubmission(true)) {
+    return;
+  }
+  std::swap(memexport_ranges_, merged);
+  IssueDrawMemexportReadbackFullPath(total_size);
+  std::swap(memexport_ranges_, merged);
 }
 
 bool VulkanCommandProcessor::IssueDrawMemexportReadbackFullPath(u32 total_size) {

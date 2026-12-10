@@ -451,6 +451,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool IssueCopyReadbackResolvePath();
   bool IssueDrawMemexportReadbackFullPath(u32 total_size);
   bool IssueDrawMemexportReadbackFastPath(u32 total_size);
+  // LOCAL FIX (lms-recomp): batched memexport readback, one GPU wait per frame (setting
+  // gpu.xenos.readback_memexport_batched), as in the D3D12 backend.
+  void FlushPendingMemexportReadback();
 
   void SplitPendingBarrier();
 
@@ -798,6 +801,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   SPIRVShaderTranslator::SystemConstants system_constants_;
 
   std::vector<draw_state::MemExportRange> memexport_ranges_;
+  // Byte ranges [start, end) exported this frame and not read back yet (batched mode).
+  std::vector<std::pair<u32, u32>> memexport_pending_ranges_;
 };
 
 }  // namespace rex::gpu::vulkan
