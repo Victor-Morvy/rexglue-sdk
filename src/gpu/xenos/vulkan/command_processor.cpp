@@ -13,6 +13,8 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <mutex>
@@ -55,6 +57,62 @@
 static_assert(GLSLANG_VERSION_MAJOR == 11);
 
 namespace rex::gpu::vulkan {
+
+// LOCAL FIX (lms-recomp): gpu.xenos.memexport_copy_shaders, parsed once per setting value.
+namespace {
+bool IsMemExportCopyShader(const std::string& setting, u64 hash) {
+  static std::string cached_setting = "";
+  static std::vector<u64> hashes;
+  if (setting != cached_setting) {
+    cached_setting = setting;
+    hashes.clear();
+    size_t pos = 0;
+    while (pos < setting.size()) {
+      size_t end = setting.find(',', pos);
+      if (end == std::string::npos) end = setting.size();
+      std::string item = setting.substr(pos, end - pos);
+      item.erase(std::remove_if(item.begin(), item.end(), [](char c) { return c == ' '; }),
+                 item.end());
+      if (!item.empty()) hashes.push_back(std::strtoull(item.c_str(), nullptr, 16));
+      pos = end + 1;
+    }
+  }
+  return std::find(hashes.begin(), hashes.end(), hash) != hashes.end();
+}
+}  // namespace
+
+// LOCAL DIAGNOSTIC (lms-recomp): REX_MEMCOPY_CHECK=1. LEGO Marvel's only memexport vertex shader
+// looks like a GPU memcpy (fetch 64 bytes per vertex from vf0, export them unchanged). For each
+// such draw, record source (vf0), destination (stream c0) and draw parameters; after the batched
+// readback compare the bytes and write memcopy_check.txt.
+namespace {
+struct MemCopyRecord {
+  u32 src, src_size, dst, dst_size, num_indices, source_select, indx_offset, min_vtx, max_vtx;
+  float c1x, c255[4];
+  u32 export_bytes_per_element;
+  u32 fetch_endian, export_endian, fetch_dword0, fetch_dword1;
+};
+struct MemCopyCheckState {
+  bool enabled = false;
+  std::vector<MemCopyRecord> frame;
+  u64 draws = 0, checked = 0, equal_at_0 = 0, equal_at_base = 0, differ = 0, frames = 0;
+  int searched = 0;
+  std::vector<MemCopyRecord> samples;
+};
+MemCopyCheckState& MemCopyCheck() {
+  static MemCopyCheckState s = [] {
+    MemCopyCheckState st;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    const char* v = std::getenv("REX_MEMCOPY_CHECK");
+#pragma clang diagnostic pop
+    st.enabled = v && v[0] == '1';
+    return st;
+  }();
+  return s;
+}
+}  // namespace
+
 
 namespace {
 
@@ -3454,6 +3512,57 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
   }
   pipeline_cache_->AnalyzeShaderUCode(*vertex_shader);
   bool memexport_used_vertex = vertex_shader->GetMemExportEMWritten() != 0;
+  // LOCAL FIX (lms-recomp): memexport memcpy shader -> buffer copy inside shared memory.
+  // Shader (LEGO Marvel 9E10D1C39A24E18B): r = vfetch(vf0, index) as 8 x 16_16_16_16 (64 bytes,
+  // stride 64), export index*8 (c255.w) elements of 8 bytes to stream c0, so
+  // dst[c0 + i*64] = src[vf0 + (i + VGT_INDX_OFFSET)*64] for i < num_indices, auto-indexed.
+  if (memexport_used_vertex &&
+      IsMemExportCopyShader(GetXenosSettings().memexport_copy_shaders.Get(),
+                            vertex_shader->GetUcodeDataHash())) {
+    const auto initiator = regs.Get<xenos::reg::VGT_DRAW_INITIATOR>();
+    const xenos::VertexFetch vf0 = regs.GetVertexFetch(0);
+    const u32 cbase = regs.Get<xenos::reg::SQ_VS_CONST>().base;
+    const xenos::MemExportStream stream = regs.GetMemExportStream(cbase + 0);
+    const i32 index_offset = regs.Get<i32>(xenos::Register::VGT_INDX_OFFSET);
+    const u32 count = initiator.num_indices;
+    if (initiator.source_select == xenos::SourceSelect::kAutoIndex && count &&
+        vf0.type == xenos::FetchConstantType::kVertex && stream.const_0x1 == 0x1 &&
+        index_offset >= 0) {
+      const u32 src = ((vf0.address << 2) & 0x1FFFFFFF) + u32(index_offset) * 64;
+      const u32 dst = (u32(stream.base_address) << 2) & 0x1FFFFFFF;
+      const u32 size = count * 64;
+      const u32 dst_limit = stream.index_count * 8;  // 8-byte elements
+      if (size <= dst_limit && src + size <= SharedMemory::kBufferSize &&
+          dst + size <= SharedMemory::kBufferSize && (src + size <= dst || dst + size <= src)) {
+        if (!BeginSubmission(true)) {
+          return draw_fail("begin_submission_memexport_copy");
+        }
+        if (!shared_memory_->RequestRange(src, size) || !shared_memory_->RequestRange(dst, size)) {
+          return false;
+        }
+        shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+        shared_memory_->Use(VulkanSharedMemory::Usage::kTransferDestination, {dst, size});
+        SubmitBarriers(true);
+        VkBufferCopy region = {};
+        region.srcOffset = src;
+        region.dstOffset = dst;
+        region.size = size;
+        deferred_command_buffer_.CmdVkCopyBuffer(shared_memory_->GetBuffer(),
+                                                 shared_memory_->GetBuffer(), 1, &region);
+        shared_memory_->RangeWrittenByGPU(dst, size);
+        if (IsReadbackMemexportEnabled()) {
+          if (GetXenosSettings().readback_memexport_batched.Get()) {
+            memexport_pending_ranges_.emplace_back(dst, dst + size);
+          } else {
+            memexport_ranges_.clear();
+            memexport_ranges_.emplace_back(dst >> 2, size);
+            IssueDrawMemexportReadbackFullPath(size);
+          }
+        }
+        return true;
+      }
+    }
+  }
   // LOCAL FIX (lms-recomp): live shader skip list (gpu/xenos/shader_skip_list.h).
   if (!memexport_used_vertex &&
       lms::ShaderSkipList().Contains(lms::ShaderSkipList().vs, vertex_shader->GetUcodeDataHash())) {
@@ -3919,6 +4028,41 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
     }
     if (memexport_total_size) {
       if (GetXenosSettings().readback_memexport_batched.Get()) {
+        if (MemCopyCheckState& mcc = MemCopyCheck();
+            mcc.enabled && vertex_shader->GetUcodeDataHash() == 0x9E10D1C39A24E18Bull &&
+            !memexport_ranges_.empty()) {
+          MemCopyRecord r{};
+          const xenos::VertexFetch vf0 = regs.GetVertexFetch(0);
+          r.src = vf0.address << 2;
+          r.src_size = vf0.size << 2;
+          r.fetch_endian = u32(vf0.endian);
+          r.fetch_dword0 = vf0.dword_0;
+          r.fetch_dword1 = vf0.dword_1;
+          r.dst = memexport_ranges_.front().base_address_dwords << 2;
+          r.dst_size = memexport_ranges_.front().size_bytes;
+          const auto initiator = regs.Get<xenos::reg::VGT_DRAW_INITIATOR>();
+          r.num_indices = initiator.num_indices;
+          r.source_select = u32(initiator.source_select);
+          r.indx_offset = regs.Get<u32>(xenos::Register::VGT_INDX_OFFSET);
+          r.min_vtx = regs.Get<u32>(xenos::Register::VGT_MIN_VTX_INDX);
+          r.max_vtx = regs.Get<u32>(xenos::Register::VGT_MAX_VTX_INDX);
+          const u32 cbase = regs.Get<xenos::reg::SQ_VS_CONST>().base;
+          auto cf = [&](u32 index, u32 comp) {
+            return regs.Get<float>(static_cast<xenos::Register>(
+                std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) + 4 * (cbase + index) +
+                comp));
+          };
+          r.c1x = cf(1, 0);
+          for (u32 c = 0; c < 4; ++c) r.c255[c] = cf(255, c);
+          const xenos::MemExportStream st = regs.GetMemExportStream(cbase + 0);
+          r.export_endian = u32(st.endianness);
+          r.export_bytes_per_element =
+              xenos::FormatInfo::Get(static_cast<xenos::TextureFormat>(st.format))->bits_per_pixel /
+              8;
+          ++mcc.draws;
+          mcc.frame.push_back(r);
+          if (mcc.samples.size() < 40) mcc.samples.push_back(r);
+        }
         for (const draw_state::MemExportRange& memexport_range : memexport_ranges_) {
           const u32 start = memexport_range.base_address_dwords << 2;
           memexport_pending_ranges_.emplace_back(start, start + memexport_range.size_bytes);
@@ -3934,7 +4078,109 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
   return true;
 }
 
+
 void VulkanCommandProcessor::FlushPendingMemexportReadback() {
+  MemCopyCheckState& mcc = MemCopyCheck();
+  struct MemCopyFinish {
+    VulkanCommandProcessor* self;
+    MemCopyCheckState& mcc;
+    ~MemCopyFinish() {
+      if (!mcc.enabled || mcc.frame.empty()) {
+        return;
+      }
+      for (const MemCopyRecord& r : mcc.frame) {
+        const u32 n = std::min(r.src_size, r.dst_size);
+        const u8* src = GetPhysicalForRead(self->physical_memory_, r.src, n);
+        const u8* dst = GetPhysicalForRead(self->physical_memory_, r.dst, n);
+        if (!src || !dst || !n) {
+          continue;
+        }
+        ++mcc.checked;
+        // Offset of the first exported vertex inside the source, from the index math
+        // (index - c1.x) * c255.w elements: assume element 0 lands at dst.
+        const u32 base_off = r.min_vtx > u32(r.c1x) ? (r.min_vtx - u32(r.c1x)) * 64 : 0;
+        if (std::memcmp(src, dst, n) == 0) {
+          ++mcc.equal_at_0;
+        } else if (base_off < r.src_size &&
+                   std::memcmp(src + base_off, dst, std::min(n, r.src_size - base_off)) == 0) {
+          ++mcc.equal_at_base;
+        } else {
+          ++mcc.differ;
+        }
+      }
+      // Frames 600/900/1200: for a few draws, search the copied bytes inside the source block
+      // under byte-order transforms (identity, 8in16, 8in32, 16in32) to find the real source.
+      if ((mcc.frames == 600 || mcc.frames == 900 || mcc.frames == 1200) && mcc.searched < 30) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        if (FILE* f = std::fopen("memcopy_search.txt", "a")) {
+#pragma clang diagnostic pop
+          auto transform = [](const u8* in, u8* out, int t) {
+            for (int i = 0; i < 64; i += 4) {
+              const u8 a = in[i], b = in[i + 1], c = in[i + 2], d = in[i + 3];
+              switch (t) {
+                case 0: out[i] = a; out[i + 1] = b; out[i + 2] = c; out[i + 3] = d; break;
+                case 1: out[i] = b; out[i + 1] = a; out[i + 2] = d; out[i + 3] = c; break;
+                case 2: out[i] = d; out[i + 1] = c; out[i + 2] = b; out[i + 3] = a; break;
+                default: out[i] = c; out[i + 1] = d; out[i + 2] = a; out[i + 3] = b; break;
+              }
+            }
+          };
+          for (const MemCopyRecord& r : mcc.frame) {
+            if (mcc.searched >= 30 || r.dst_size < 128) continue;
+            const u8* dst = GetPhysicalForRead(self->physical_memory_, r.dst, 64);
+            const u8* src = GetPhysicalForRead(self->physical_memory_, r.src, r.src_size);
+            if (!dst || !src) continue;
+            ++mcc.searched;
+            long long found = -1;
+            int found_t = -1;
+            u8 want[64];
+            for (int t = 0; t < 4 && found < 0; ++t) {
+              transform(dst, want, t);
+              for (u32 off = 0; off + 64 <= r.src_size; off += 8) {
+                if (std::memcmp(src + off, want, 64) == 0) {
+                  found = off;
+                  found_t = t;
+                  break;
+                }
+              }
+            }
+            std::fprintf(f,
+                         "frame %llu dst %08X+%u src %08X fetch_endian %u export_endian %u "
+                         "vf %08X %08X found_off %lld transform %d n %u dst0 %02X%02X%02X%02X"
+                         "%02X%02X%02X%02X""\n",
+                         (unsigned long long)mcc.frames, r.dst, r.dst_size, r.src, r.fetch_endian,
+                         r.export_endian, r.fetch_dword0, r.fetch_dword1, found, found_t,
+                         r.num_indices, dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6],
+                         dst[7]);
+          }
+          std::fclose(f);
+        }
+      }
+      mcc.frame.clear();
+      if ((++mcc.frames % 120) == 0) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        if (FILE* f = std::fopen("memcopy_check.txt", "w")) {
+#pragma clang diagnostic pop
+          std::fprintf(f,
+                       "draws %llu checked %llu equal_at_0 %llu equal_at_base %llu differ %llu\n",
+                       (unsigned long long)mcc.draws, (unsigned long long)mcc.checked,
+                       (unsigned long long)mcc.equal_at_0, (unsigned long long)mcc.equal_at_base,
+                       (unsigned long long)mcc.differ);
+          for (const MemCopyRecord& r : mcc.samples) {
+            std::fprintf(f,
+                         "src %08X+%u dst %08X+%u n %u sel %u off %d vtx %u..%u c1x %g c255 %g %g "
+                         "%g %g elem %u\n",
+                         r.src, r.src_size, r.dst, r.dst_size, r.num_indices, r.source_select,
+                         int(r.indx_offset), r.min_vtx, r.max_vtx, r.c1x, r.c255[0], r.c255[1],
+                         r.c255[2], r.c255[3], r.export_bytes_per_element);
+          }
+          std::fclose(f);
+        }
+      }
+    }
+  } memcopy_finish{this, mcc};
   if (memexport_pending_ranges_.empty()) {
     return;
   }

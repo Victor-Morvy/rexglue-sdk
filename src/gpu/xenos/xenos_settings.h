@@ -96,6 +96,12 @@ class XenosSettings : public SettingOwner {
   // LOCAL FIX (lms-recomp): skip every draw that uses one of these pixel shaders.
   REX_SETTING(std::string, skip_pixel_shaders, "",
               "Comma separated pixel shader ucode hashes (hex) whose draws are skipped");
+  // LOCAL FIX (lms-recomp): vertex shaders (hex ucode hashes, comma separated) that are a pure
+  // GPU memcpy through memexport (fetch 64 bytes per vertex from vf0, export them unchanged to
+  // stream c0). Their draws become a buffer copy inside shared memory, which needs no vertex
+  // shader stores (missing on Mali) and no shader at all.
+  REX_SETTING(std::string, memexport_copy_shaders, "",
+              "Vertex shader hashes of memexport memcpy shaders to run as buffer copies");
   REX_SETTING(bool, readback_memexport_batched, false,
               "Read memexport results back once per frame, before presenting, instead of after "
               "every exporting draw");
