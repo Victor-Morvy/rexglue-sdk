@@ -766,6 +766,13 @@ Result<NativeWindow> SDL3UIDriver::GetNativeWindow() const {
         SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr);
     return result;
   }
+#if defined(__ANDROID__)
+  if (void* anw = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr)) {
+    result.type = NativeWindow::Type::kAndroid;
+    result.window = anw;
+    return result;
+  }
+#endif
   const u64 x11_window =
       static_cast<u64>(SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0));
   if (x11_window) {

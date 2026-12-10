@@ -157,6 +157,11 @@ gpu::Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
     type_flags |= gpu::Surface::kTypeFlagWin32HWND;
   }
 #endif
+#if REX_PLATFORM_ANDROID
+  if (instance_extensions.ext_KHR_android_surface) {
+    type_flags |= gpu::Surface::kTypeFlagAndroidNativeWindow;
+  }
+#endif
 #if REX_PLATFORM_MAC
   if (instance_extensions.ext_EXT_metal_surface) {
     type_flags |= gpu::Surface::kTypeFlagCAMetalLayer;
@@ -307,6 +312,18 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
         surface_create_info.display = static_cast<wl_display*>(wayland_surface.GetDisplay());
         surface_create_info.surface = static_cast<wl_surface*>(wayland_surface.GetHWND());
         vulkan_surface_create_result = ifn.vkCreateWaylandSurfaceKHR(
+            instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
+      } break;
+#endif
+#if REX_PLATFORM_ANDROID
+      case gpu::Surface::kTypeIndexAndroidNativeWindow: {
+        auto& android_surface = static_cast<const gpu::NativeSurface&>(new_surface);
+        VkAndroidSurfaceCreateInfoKHR surface_create_info;
+        surface_create_info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+        surface_create_info.pNext = nullptr;
+        surface_create_info.flags = 0;
+        surface_create_info.window = static_cast<ANativeWindow*>(android_surface.GetHWND());
+        vulkan_surface_create_result = ifn.vkCreateAndroidSurfaceKHR(
             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
       } break;
 #endif

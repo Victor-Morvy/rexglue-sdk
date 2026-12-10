@@ -294,7 +294,9 @@ std::jthread Spawn(std::string_view name, F&& fn) {
 #if REX_PLATFORM_MAC && !defined(_XOPEN_SOURCE)
 #define _XOPEN_SOURCE 700
 #endif
+#if !REX_PLATFORM_ANDROID
 #include <ucontext.h>
+#endif
 #include <cstdint>
 #include <vector>
 #endif
@@ -333,12 +335,22 @@ struct REX_API Fiber {
    */
   static Fiber* GetCurrent();
 
+#if REX_PLATFORM_ANDROID
+  /** Internal: first code a new fiber runs (called from the assembly entry thunk). */
+  static void RunTrampoline() { Trampoline(); }
+#endif
+
  private:
 #if REX_PLATFORM_WIN32
   void* handle_ = nullptr;
   bool is_thread_fiber_ = false;
 #elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+#if REX_PLATFORM_ANDROID
+  // LOCAL (lms-recomp): bionic has no ucontext; fiber_posix.cpp switches stacks in assembly.
+  void* saved_sp_ = nullptr;
+#else
   ucontext_t context_{};
+#endif
   std::vector<u8> stack_;
   void (*entry_)(void*) = nullptr;
   void* arg_ = nullptr;

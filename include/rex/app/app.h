@@ -393,6 +393,14 @@ REX_APP_API CLIArgList GetWindowsCommandLine();
     return ::rex::app::detail::RunGuarded(                               \
         [&] { return fn(::rex::CLIArgList::Parse(argc, argv)); });       \
   }
+#elif defined(__ANDROID__)
+/* LOCAL (lms-recomp): SDLActivity loads the game library and calls SDL_main. */
+#define REX_DETAIL_ENTRY_POINTS(fn) \
+  extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** argv) { \
+    return ::rex::app::detail::RunGuarded( \
+        [&] { return fn(::rex::CLIArgList::Parse(argc, argv)); }); \
+  } \
+  int main(int argc, char** argv) { return SDL_main(argc, argv); }
 #else
 #define REX_DETAIL_ENTRY_POINTS(fn)                                \
   int main(int argc, char** argv) {                                \

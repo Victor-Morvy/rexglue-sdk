@@ -16,7 +16,7 @@ target_include_directories(
 )
 rexglue_add_version_resource(rexgpu DESCRIPTION "ReXGlue graphics")
 
-if (NOT WIN32 AND NOT APPLE)
+if (NOT WIN32 AND NOT APPLE AND NOT ANDROID)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(X11_XCB REQUIRED x11-xcb)
   pkg_check_modules(WAYLAND REQUIRED wayland-client)
@@ -31,3 +31,6 @@ target_include_directories(
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(rexgpu ${REX_GPU_SCOPE} rexbase)
+if (ANDROID)
+  target_link_libraries(rexgpu ${REX_GPU_SCOPE} android)
+endif ()
