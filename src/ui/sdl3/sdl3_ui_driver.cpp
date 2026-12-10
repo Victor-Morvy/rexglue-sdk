@@ -351,6 +351,34 @@ struct SDL3UIDriver::State {
     }
   }
 
+  // LOCAL FIX (lms-recomp): touch screens. SDL reports fingers in window-relative 0..1 units;
+  // deliver them as UIEvent::kTouch with physical pixel coordinates and the finger ID as pointer.
+  void HandleFinger(const SDL_Event& event) const {
+    TouchEvent::Action action = TouchEvent::Action::kMove;
+    switch (event.type) {
+      case SDL_EVENT_FINGER_DOWN:
+        action = TouchEvent::Action::kDown;
+        break;
+      case SDL_EVENT_FINGER_UP:
+        action = TouchEvent::Action::kUp;
+        break;
+      case SDL_EVENT_FINGER_CANCELED:
+        action = TouchEvent::Action::kCancel;
+        break;
+      default:
+        break;
+    }
+    int width = 0;
+    int height = 0;
+    if (window) {
+      SDL_GetWindowSizeInPixels(window, &width, &height);
+    }
+    TouchEvent e(UIEvent::Type::kTouch, static_cast<u32>(event.tfinger.fingerID), action,
+                 event.tfinger.x * static_cast<f32>(width),
+                 event.tfinger.y * static_cast<f32>(height));
+    Deliver(e);
+  }
+
   void Process(const SDL_Event& event) {
     if (event.type == wakeup_event) {
       return;
@@ -380,19 +408,28 @@ struct SDL3UIDriver::State {
         }
         break;
       case SDL_EVENT_MOUSE_MOTION:
-        if (event.motion.windowID == window_id) {
+        // Touches arrive as finger events (HandleFinger); skip SDL's synthesized mouse copy.
+        if (event.motion.windowID == window_id && event.motion.which != SDL_TOUCH_MOUSEID) {
           HandleMouse(event);
         }
         break;
       case SDL_EVENT_MOUSE_BUTTON_DOWN:
       case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (event.button.windowID == window_id) {
+        if (event.button.windowID == window_id && event.button.which != SDL_TOUCH_MOUSEID) {
           HandleMouse(event);
         }
         break;
       case SDL_EVENT_MOUSE_WHEEL:
         if (event.wheel.windowID == window_id) {
           HandleMouse(event);
+        }
+        break;
+      case SDL_EVENT_FINGER_DOWN:
+      case SDL_EVENT_FINGER_UP:
+      case SDL_EVENT_FINGER_MOTION:
+      case SDL_EVENT_FINGER_CANCELED:
+        if (event.tfinger.windowID == window_id) {
+          HandleFinger(event);
         }
         break;
       case SDL_EVENT_DROP_FILE:
