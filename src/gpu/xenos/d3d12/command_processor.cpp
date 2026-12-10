@@ -14,7 +14,10 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <sstream>
 #include <tuple>
@@ -1796,6 +1799,77 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
   gamma_ramp_pwl_up_to_date_ = false;
 }
 
+// -------------------------------------------------------------------------------------------------
+// LOCAL FIX (lms-recomp): shader skip list. Draws using a listed pixel shader, or a listed vertex
+// shader (prefix "vs:"), are dropped. Sources: the gpu.xenos.skip_pixel_shaders setting (comma
+// separated pixel shader hashes) plus the file skip_shaders.txt in the working directory, one
+// hash per line, '#' starts a comment. The file is re-read about once a second while the game
+// runs, so passes can be switched off and on live.
+// -------------------------------------------------------------------------------------------------
+namespace {
+struct ShaderSkipListState {
+  std::vector<u64> ps, vs;
+  std::filesystem::file_time_type file_time{};
+  bool file_present = false;
+  u64 frame = 0;
+  bool Contains(const std::vector<u64>& list, u64 hash) const {
+    return !list.empty() && std::find(list.begin(), list.end(), hash) != list.end();
+  }
+};
+ShaderSkipListState& ShaderSkipList() {
+  static ShaderSkipListState state;
+  return state;
+}
+void ParseSkipItem(std::string item, ShaderSkipListState& out) {
+  const size_t hash_pos = item.find('#');
+  if (hash_pos != std::string::npos) item.resize(hash_pos);
+  while (!item.empty() && std::isspace(static_cast<unsigned char>(item.back()))) item.pop_back();
+  size_t first = 0;
+  while (first < item.size() && std::isspace(static_cast<unsigned char>(item[first]))) ++first;
+  item.erase(0, first);
+  bool vertex = false;
+  if (item.rfind("vs:", 0) == 0 || item.rfind("VS:", 0) == 0) {
+    vertex = true;
+    item.erase(0, 3);
+  } else if (item.rfind("ps:", 0) == 0 || item.rfind("PS:", 0) == 0) {
+    item.erase(0, 3);
+  }
+  if (item.empty()) return;
+  const u64 hash = std::strtoull(item.c_str(), nullptr, 16);
+  if (hash) (vertex ? out.vs : out.ps).push_back(hash);
+}
+void ReloadShaderSkipList(const std::string& setting) {
+  ShaderSkipListState& state = ShaderSkipList();
+  const bool first = state.frame == 0;
+  if (!first && (state.frame++ % 30) != 0) return;
+  if (first) state.frame = 1;
+  std::error_code ec;
+  const std::filesystem::path path("skip_shaders.txt");
+  const bool present = std::filesystem::exists(path, ec);
+  const auto time = present ? std::filesystem::last_write_time(path, ec)
+                            : std::filesystem::file_time_type{};
+  if (!first && present == state.file_present && time == state.file_time) return;
+  state.file_present = present;
+  state.file_time = time;
+  ShaderSkipListState fresh;
+  size_t pos = 0;
+  while (pos < setting.size()) {
+    size_t end = setting.find(',', pos);
+    if (end == std::string::npos) end = setting.size();
+    ParseSkipItem(setting.substr(pos, end - pos), fresh);
+    pos = end + 1;
+  }
+  if (present) {
+    std::ifstream file(path);
+    std::string line;
+    while (std::getline(file, line)) ParseSkipItem(line, fresh);
+  }
+  state.ps = std::move(fresh.ps);
+  state.vs = std::move(fresh.vs);
+  REXGPU_INFO("shader skip list: {} pixel, {} vertex", state.ps.size(), state.vs.size());
+}
+}  // namespace
+
 void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
                                       u32 frontbuffer_height) {
   REX_PROFILE_SCOPE("gpu");
@@ -1811,6 +1885,8 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
   }
 
   FlushPendingMemexportReadback();
+  GpuProfileEndFrame();
+  ReloadShaderSkipList(GetXenosSettings().skip_pixel_shaders.Get());
 
   if (!BeginSubmission(true)) {
     REXGPU_ERROR("IssueSwap: BeginSubmission failed");
@@ -2175,6 +2251,11 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
   }
   pipeline_cache_->AnalyzeShaderUCode(*vertex_shader);
   bool memexport_used_vertex = vertex_shader->GetMemExportEMWritten() != 0;
+  // LOCAL FIX (lms-recomp): live shader skip list, see ShaderSkipList.
+  if (!memexport_used_vertex &&
+      ShaderSkipList().Contains(ShaderSkipList().vs, vertex_shader->GetUcodeDataHash())) {
+    return true;
+  }
 
   bool primitive_polygonal = draw_state::IsPrimitivePolygonal(regs);
   bool is_rasterization_done =
@@ -2196,22 +2277,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
       // LOCAL FIX (lms-recomp): drop draws whose pixel shader is in gpu.xenos.skip_pixel_shaders
       // (comma separated ucode hashes), used to remove the camera motion blur pass.
       if (pixel_shader) {
-        static const std::vector<u64> skip_hashes = [this] {
-          std::vector<u64> hashes;
-          const std::string list = GetXenosSettings().skip_pixel_shaders.Get();
-          size_t pos = 0;
-          while (pos < list.size()) {
-            size_t end = list.find(',', pos);
-            if (end == std::string::npos) end = list.size();
-            const std::string item = list.substr(pos, end - pos);
-            if (!item.empty()) hashes.push_back(std::strtoull(item.c_str(), nullptr, 16));
-            pos = end + 1;
-          }
-          return hashes;
-        }();
-        if (!skip_hashes.empty() &&
-            std::find(skip_hashes.begin(), skip_hashes.end(), pixel_shader->GetUcodeDataHash()) !=
-                skip_hashes.end()) {
+        if (ShaderSkipList().Contains(ShaderSkipList().ps, pixel_shader->GetUcodeDataHash())) {
           return true;
         }
       }
@@ -2506,8 +2572,14 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
     SubmitBarriers();
     REX_PERF_INC("draw_calls");
     REX_PERF_ADD("vertices_processed", primitive_processing_result.host_draw_vertex_count);
+    const bool gpu_profile = GpuProfileCapturing();
+    const u64 gpu_profile_ps = pixel_shader ? pixel_shader->GetUcodeDataHash() : 0;
+    if (gpu_profile) GpuProfileMark(false, 0, 0, 0);
     deferred_command_list_.D3DDrawInstanced(primitive_processing_result.host_draw_vertex_count, 1,
                                             0, 0);
+    if (gpu_profile)
+      GpuProfileMark(true, vertex_shader->GetUcodeDataHash(), gpu_profile_ps,
+                     primitive_processing_result.host_draw_vertex_count);
   } else {
     D3D12_INDEX_BUFFER_VIEW index_buffer_view;
     index_buffer_view.SizeInBytes = primitive_processing_result.host_draw_vertex_count;
@@ -2563,8 +2635,14 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
     SubmitBarriers();
     REX_PERF_INC("draw_calls");
     REX_PERF_ADD("vertices_processed", primitive_processing_result.host_draw_vertex_count);
+    const bool gpu_profile = GpuProfileCapturing();
+    const u64 gpu_profile_ps = pixel_shader ? pixel_shader->GetUcodeDataHash() : 0;
+    if (gpu_profile) GpuProfileMark(false, 0, 0, 0);
     deferred_command_list_.D3DDrawIndexedInstanced(
         primitive_processing_result.host_draw_vertex_count, 1, 0, 0, 0);
+    if (gpu_profile)
+      GpuProfileMark(true, vertex_shader->GetUcodeDataHash(), gpu_profile_ps,
+                     primitive_processing_result.host_draw_vertex_count);
     if (scratch_index_buffer != nullptr) {
       ReleaseScratchGPUBuffer(scratch_index_buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
     }
@@ -2645,6 +2723,144 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
   }
 
   return true;
+}
+
+// -------------------------------------------------------------------------------------------------
+// LOCAL DIAGNOSTIC (lms-recomp): REX_GPU_PROFILE=1. Every 120th frame gets a GPU timestamp before
+// and after each draw; the time inside draws is summed per (vertex shader, pixel shader) and the
+// time between draws (resolves, clears, copies, idle) separately. gpu_profile.txt (working
+// directory) is rewritten after each captured frame, sorted by cost. Timestamps of overlapping
+// draws are approximate, but the ranking is what matters.
+// -------------------------------------------------------------------------------------------------
+namespace {
+struct GpuProfileState {
+  static constexpr u32 kMaxDraws = 16384;
+  bool enabled = false;
+  bool initialized = false;
+  bool capturing = false;
+  u64 frame = 0;
+  u64 frequency = 1;
+  Microsoft::WRL::ComPtr<ID3D12QueryHeap> heap;
+  Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+  u32 marks = 0;  // timestamps written this capture
+  struct Draw {
+    u64 vs, ps;
+    u32 vertices;
+  };
+  std::vector<Draw> draws;
+  struct Total {
+    double ms = 0;
+    u64 draws = 0;
+    u64 vertices = 0;
+  };
+  std::map<std::pair<u64, u64>, Total> totals;
+  double between_ms = 0, frame_ms = 0;
+  u64 frames_captured = 0;
+};
+GpuProfileState& GpuProfile() {
+  static GpuProfileState state = [] {
+    GpuProfileState s;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    const char* v = std::getenv("REX_GPU_PROFILE");
+#pragma clang diagnostic pop
+    s.enabled = v && v[0] == '1';
+    return s;
+  }();
+  return state;
+}
+}  // namespace
+
+bool D3D12CommandProcessor::GpuProfileCapturing() const {
+  const GpuProfileState& p = GpuProfile();
+  return p.capturing && p.marks + 2 <= 2 * GpuProfileState::kMaxDraws;
+}
+
+void D3D12CommandProcessor::GpuProfileMark(bool after_draw, u64 vs_hash, u64 ps_hash,
+                                           u32 vertex_count) {
+  GpuProfileState& p = GpuProfile();
+  deferred_command_list_.D3DEndQuery(p.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, p.marks++);
+  if (after_draw) p.draws.push_back({vs_hash, ps_hash, vertex_count});
+}
+
+void D3D12CommandProcessor::GpuProfileEndFrame() {
+  GpuProfileState& p = GpuProfile();
+  if (!p.enabled) return;
+  if (!p.initialized) {
+    p.initialized = true;
+    const gpu::d3d12::D3D12Provider& provider = GetD3D12Provider();
+    ID3D12Device* device = provider.GetDevice();
+    D3D12_QUERY_HEAP_DESC heap_desc = {};
+    heap_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    heap_desc.Count = 2 * GpuProfileState::kMaxDraws;
+    D3D12_RESOURCE_DESC buffer_desc;
+    gpu::d3d12::objects::FillBufferResourceDesc(buffer_desc, sizeof(u64) * heap_desc.Count,
+                                                D3D12_RESOURCE_FLAG_NONE);
+    if (FAILED(provider.GetDirectQueue()->GetTimestampFrequency(&p.frequency)) ||
+        FAILED(device->CreateQueryHeap(&heap_desc, IID_PPV_ARGS(&p.heap))) ||
+        FAILED(device->CreateCommittedResource(
+            &gpu::d3d12::objects::kHeapPropertiesReadback, D3D12_HEAP_FLAG_NONE, &buffer_desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&p.readback)))) {
+      p.enabled = false;
+      return;
+    }
+  }
+  if (p.capturing && p.marks >= 2 && BeginSubmission(true)) {
+    deferred_command_list_.D3DResolveQueryData(p.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0,
+                                               p.marks, p.readback.Get(), 0);
+    if (AwaitAllQueueOperationsCompletion()) {
+      D3D12_RANGE range = {0, sizeof(u64) * p.marks};
+      void* mapping = nullptr;
+      if (SUCCEEDED(p.readback->Map(0, &range, &mapping))) {
+        const u64* t = reinterpret_cast<const u64*>(mapping);
+        const double to_ms = 1000.0 / double(p.frequency);
+        for (size_t i = 0; i < p.draws.size(); ++i) {
+          const u64 before = t[2 * i], after = t[2 * i + 1];
+          GpuProfileState::Total& total = p.totals[{p.draws[i].vs, p.draws[i].ps}];
+          if (after > before) total.ms += double(after - before) * to_ms;
+          total.draws += 1;
+          total.vertices += p.draws[i].vertices;
+          if (i > 0 && before > t[2 * i - 1]) p.between_ms += double(before - t[2 * i - 1]) * to_ms;
+        }
+        if (t[p.marks - 1] > t[0]) p.frame_ms += double(t[p.marks - 1] - t[0]) * to_ms;
+        ++p.frames_captured;
+        D3D12_RANGE written = {};
+        p.readback->Unmap(0, &written);
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        if (FILE* f = std::fopen("gpu_profile.txt", "w")) {
+#pragma clang diagnostic pop
+          const double n = double(p.frames_captured);
+          double draws_ms = 0;
+          for (const auto& [key, total] : p.totals) draws_ms += total.ms;
+          std::fprintf(f,
+                       "captured frames: %llu   avg per frame: first->last %.2f ms, inside draws "
+                       "%.2f ms, between draws (resolve/clear/copy/idle) %.2f ms\n",
+                       (unsigned long long)p.frames_captured, p.frame_ms / n, draws_ms / n,
+                       p.between_ms / n);
+          std::fprintf(f, "%9s %6s %9s %11s  %-16s %-16s\n", "ms/frame", "%", "draws/fr",
+                       "verts/draw", "pixel shader", "vertex shader");
+          std::vector<std::pair<std::pair<u64, u64>, GpuProfileState::Total>> rows(
+              p.totals.begin(), p.totals.end());
+          std::sort(rows.begin(), rows.end(),
+                    [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+          for (size_t i = 0; i < rows.size() && i < 80; ++i) {
+            const auto& [key, total] = rows[i];
+            std::fprintf(f, "%9.3f %6.2f %9.1f %11.0f  %016llX %016llX\n", total.ms / n,
+                         draws_ms > 0 ? 100.0 * total.ms / draws_ms : 0.0,
+                         double(total.draws) / n,
+                         total.draws ? double(total.vertices) / double(total.draws) : 0.0,
+                         (unsigned long long)key.second, (unsigned long long)key.first);
+          }
+          std::fclose(f);
+        }
+      }
+    }
+  }
+  p.marks = 0;
+  p.draws.clear();
+  p.capturing = (++p.frame % 120) == 0;
 }
 
 void D3D12CommandProcessor::FlushPendingMemexportReadback() {

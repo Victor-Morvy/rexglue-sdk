@@ -389,6 +389,10 @@ class D3D12CommandProcessor : public CommandProcessor {
   // LOCAL FIX (lms-recomp): batched memexport readback, one GPU wait per frame (see setting
   // readback_memexport_batched).
   void FlushPendingMemexportReadback();
+  // LOCAL DIAGNOSTIC (lms-recomp): REX_GPU_PROFILE=1 per-shader GPU time (gpu_profile.txt).
+  bool GpuProfileCapturing() const;
+  void GpuProfileMark(bool after_draw, u64 vs_hash, u64 ps_hash, u32 vertex_count);
+  void GpuProfileEndFrame();
 
   /** Returns a COPY_DEST buffer for reading GPU data back, synchronized right after use. */
   ID3D12Resource* RequestReadbackBuffer(u32 size);
